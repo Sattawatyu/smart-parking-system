@@ -13,7 +13,8 @@ Three providers, chosen in Settings (``ai_provider``):
                 (or set ANTHROPIC_API_KEY).
 * ``auto``    - (default) the first one that is configured, in the order gemini, claude, openai.
 
-API keys are read from environment variables only; they are never stored in the database.
+API keys: typed into Settings (encrypted in data/secrets.json, see secrets_store) or environment
+variables. A key saved in Settings wins. Keys are never stored in the database.
 """
 import json
 import os
@@ -22,6 +23,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 
+from . import secrets_store
 from .db import Database
 from .store import AuditStore, DashboardStore, LotStore, RateStore, ReportStore, like
 
@@ -175,18 +177,21 @@ def _post_json(url, body, headers, timeout=90, retries=2):
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.load(resp)
         except urllib.error.HTTPError as err:
-            detail = err.read().decode("utf-8", "replace")[:400]
+            detail = err.read().decode("utf-8", "replace")[:2000]
             if err.code in (429, 500, 502, 503) and attempt < retries:
                 time.sleep(2 * (attempt + 1))
                 continue
-            if err.code in (401, 403):
-                raise AssistantError("The AI service rejected the API key. Check the key in the environment "
-                                     "variables, then restart the app.") from None
+            try:   # most APIs put a readable sentence in {"error": {"message": ...}}
+                detail = json.loads(detail)["error"]["message"]
+            except (ValueError, KeyError, TypeError):
+                pass
+            if err.code in (401, 403) or "API key not valid" in detail or "API_KEY_INVALID" in detail:
+                raise AssistantError("The AI service rejected the API key. Check the key in Settings → AI assistant.") from None
             if err.code == 429:
                 raise AssistantError("Free-tier limit reached for now - wait a minute and try again.") from None
             if err.code in (500, 502, 503):
                 raise AssistantError("The AI service is busy right now - try again in a moment.") from None
-            raise AssistantError(f"The AI service returned an error ({err.code}): {detail}") from None
+            raise AssistantError(f"The AI service returned an error ({err.code}): {str(detail)[:200]}") from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
             raise AssistantError(f"Cannot reach the AI service ({getattr(err, 'reason', err)}). "
                                  "Check the internet connection (or that Ollama is running).") from None
@@ -199,7 +204,8 @@ class GeminiBackend:
 
     def __init__(self, model=None, key=None):
         self.model = model or DEFAULT_MODELS["gemini"]
-        self.key = key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        self.key = (key or secrets_store.load_key("gemini") or os.environ.get("GEMINI_API_KEY")
+                    or os.environ.get("GOOGLE_API_KEY"))
         self.messages = []
 
     @staticmethod
@@ -209,8 +215,8 @@ class GeminiBackend:
 
     def step(self, system, role):
         if not self.key:
-            raise AssistantError("No Gemini API key. Create a free key at aistudio.google.com/apikey, set it as "
-                                 "the GEMINI_API_KEY environment variable and restart the app.")
+            raise AssistantError("No Gemini API key. Create a free key at aistudio.google.com/apikey and paste it "
+                                 "in Settings → AI assistant (or set GEMINI_API_KEY).")
         decls = []
         for name, desc, schema in allowed_tools(role):
             d = {"name": name, "description": desc}
@@ -256,13 +262,14 @@ class OpenAICompatBackend:
         self.base = (base_url or os.environ.get("AI_BASE_URL") or "https://api.groq.com/openai/v1").rstrip("/")
         local = "localhost" in self.base or "127.0.0.1" in self.base
         self.model = model or ("llama3.1" if local else DEFAULT_MODELS["openai"])
-        self.key = key or os.environ.get("AI_API_KEY") or os.environ.get("GROQ_API_KEY") or ("ollama" if local else "")
+        self.key = (key or secrets_store.load_key("openai") or os.environ.get("AI_API_KEY")
+                    or os.environ.get("GROQ_API_KEY") or ("ollama" if local else ""))
         self.messages = []
 
     def step(self, system, role):
         if not self.key:
-            raise AssistantError("No API key for the OpenAI-compatible endpoint. Set AI_API_KEY (e.g. a free Groq "
-                                 "key from console.groq.com) and restart the app.")
+            raise AssistantError("No API key for the OpenAI-compatible endpoint. Paste one in Settings → AI assistant "
+                                 "(e.g. a free Groq key from console.groq.com) or set AI_API_KEY.")
         tools = [{"type": "function", "function": {"name": n, "description": d, "parameters": s}}
                  for n, d, s in allowed_tools(role)]
         body = {"model": self.model, "messages": [{"role": "system", "content": system}] + self.messages,
@@ -307,7 +314,8 @@ class ClaudeBackend:
                 import anthropic
             except ImportError:
                 raise AssistantError("Claude needs the SDK: pip install anthropic, then restart the app.") from None
-            self._client = anthropic.Anthropic()
+            saved = secrets_store.load_key("claude")
+            self._client = anthropic.Anthropic(api_key=saved) if saved else anthropic.Anthropic()
         return self._client
 
     def step(self, system, role):
@@ -341,8 +349,8 @@ class ClaudeBackend:
         except ImportError:
             return err
         if isinstance(err, anthropic.AuthenticationError) or "credential" in str(err).lower():
-            return AssistantError("Not signed in to Claude. Run `ant auth login` (or set ANTHROPIC_API_KEY) and "
-                                  "restart the app.")
+            return AssistantError("Claude rejected the credentials. Paste an API key in Settings → AI assistant, "
+                                  "or run `ant auth login`.")
         if isinstance(err, anthropic.RateLimitError):
             return AssistantError("Too many requests right now - wait a moment and try again.")
         if isinstance(err, anthropic.APIConnectionError):
@@ -367,11 +375,12 @@ def make_backend(provider=None, model=None, base_url=None):
     model = model or settings.get("ai_model") or None
     base_url = base_url or settings.get("ai_base_url") or None
     if provider == "auto":
-        if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+        if secrets_store.load_key("gemini") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
             provider = "gemini"
-        elif os.environ.get("ANTHROPIC_API_KEY"):
+        elif secrets_store.load_key("claude") or os.environ.get("ANTHROPIC_API_KEY"):
             provider = "claude"
-        elif base_url or os.environ.get("AI_BASE_URL") or os.environ.get("AI_API_KEY") or os.environ.get("GROQ_API_KEY"):
+        elif (base_url or secrets_store.load_key("openai") or os.environ.get("AI_BASE_URL")
+              or os.environ.get("AI_API_KEY") or os.environ.get("GROQ_API_KEY")):
             provider = "openai"
         else:
             provider = "gemini"   # free; its error message explains how to get a key
@@ -380,6 +389,29 @@ def make_backend(provider=None, model=None, base_url=None):
     if provider == "openai":
         return OpenAICompatBackend(model, base_url)
     return GeminiBackend(model)
+
+
+def test_connection(provider, model=None, base_url=None, key=None):
+    """One short request with the given settings. Returns (ok, message); never raises."""
+    if provider == "auto":
+        provider = None
+    try:
+        backend = make_backend(provider, model, base_url)
+        if key:
+            if isinstance(backend, ClaudeBackend):
+                import anthropic
+                backend._client = anthropic.Anthropic(api_key=key)
+            else:
+                backend.key = key
+        backend.add_user("Reply with the single word OK.")
+        text, _ = backend.step("You are a connection test. Do not call tools.", "Cashier")
+        return True, f"{backend.name} · {backend.model}: {text[:60] or 'OK'}"
+    except AssistantError as err:
+        return False, str(err)
+    except ImportError:
+        return False, "Claude needs the SDK: pip install anthropic"
+    except Exception as err:
+        return False, f"{type(err).__name__}: {err}"
 
 
 # ---------------------------------------------------------------- conversation

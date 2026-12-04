@@ -105,11 +105,9 @@ None of these tools can write, so the assistant can't change tickets, payments o
 | **OpenAI-compatible** | free options | **Groq** (free tier): URL `https://api.groq.com/openai/v1` and `AI_API_KEY`. **Ollama** (free, offline, runs on your PC): `ollama pull llama3.1` and URL `http://localhost:11434/v1`. OpenRouter and LM Studio work the same way. |
 | **Claude** | paid | `pip install anthropic`, then `ant auth login` (or set `ANTHROPIC_API_KEY`). Default model `claude-opus-5-5`. |
 
-With **auto**, the app uses Gemini when `GEMINI_API_KEY` is set, then Claude, then the OpenAI-compatible URL. API keys are read from environment variables only and are never stored in the database. On Windows:
+**Entering the key:** paste it in **Settings → AI assistant → API key** and press **Test connection**. Saved keys are encrypted with Windows DPAPI (only the same Windows user on the same PC can read them) and kept in `data/secrets.json`, outside the database and its backups. The audit log records that a key was saved or removed, never the key itself. Environment variables (`GEMINI_API_KEY`, `AI_API_KEY`, `ANTHROPIC_API_KEY`) still work, and a key saved in Settings takes priority.
 
-```powershell
-setx GEMINI_API_KEY "your-key"     # then restart the app
-```
+With **auto**, the app uses Gemini when a Gemini key is available, then Claude, then the OpenAI-compatible URL.
 
 ## Using it for real
 
@@ -132,6 +130,7 @@ parking/
   printing.py    80 mm ticket and receipt pages with QR codes
   assistant.py   AI tool-use loop (Gemini / OpenAI-compatible / Claude) and the read-only tools
   i18n.py        English / Thai interface strings
+  secrets_store.py  API keys typed in Settings (DPAPI-encrypted, outside the DB)
   ui/            customtkinter app: theme, dialogs, one module per page
 scripts/seed_demo.py   demo database
 tests/                 pytest suite (fees, triggers, payments, auth, PromptPay, assistant, i18n)

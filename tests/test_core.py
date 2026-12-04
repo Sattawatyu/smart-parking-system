@@ -343,3 +343,21 @@ def test_language_switch_is_not_audited():
     before = len(AuditStore().select("", limit=500))
     d.save_settings({"language": "th"}, None, log=False)
     assert d.setting("language") == "th" and len(AuditStore().select("", limit=500)) == before
+
+
+def test_saved_api_key_roundtrip_and_used_by_backend(monkeypatch):
+    from pathlib import Path
+
+    from parking import assistant, secrets_store
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    secrets_store.save_key("gemini", "  test-key-1234567890  ")
+    assert secrets_store.load_key("gemini") == "test-key-1234567890"
+    raw = Path(db.DB_PATH).with_name("secrets.json").read_text(encoding="utf-8")
+    assert "test-key-1234567890" not in raw or not raw.count("dpapi")          # encrypted on Windows
+    assert assistant.GeminiBackend().key == "test-key-1234567890"            # saved key is picked up
+    assert isinstance(assistant.make_backend("auto"), assistant.GeminiBackend)
+    assert "test-key" not in str(Database().settings())                      # never in the database
+    secrets_store.delete_key("gemini")
+    assert secrets_store.load_key("gemini") is None
+    assert secrets_store.mask("abcd1234567890wxyz") == "abcd…wxyz"

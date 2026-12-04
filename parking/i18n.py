@@ -161,6 +161,20 @@ TH = {
     "Usernames cannot contain spaces": "ชื่อผู้ใช้ห้ามมีช่องว่าง",
     "You cannot edit or delete the account you are signed in with": "แก้ไขหรือลบบัญชีที่กำลังใช้อยู่ไม่ได้",
     "Account deleted": "ลบบัญชีแล้ว",
+    # AI key
+    "Provider (auto = Gemini if a Gemini key is set, then Claude, then OpenAI-compatible)":
+        "ผู้ให้บริการ (auto = ใช้ Gemini ถ้ามี key แล้วจึง Claude และ OpenAI-compatible)",
+    "Paste a new key (leave blank to keep the saved one)": "วาง key ใหม่ (เว้นว่าง = ใช้ key เดิมที่บันทึกไว้)",
+    "The AI service rejected the API key. Check the key in Settings → AI assistant.":
+        "API key ไม่ถูกต้อง ตรวจสอบ key ที่หน้า ตั้งค่า → ผู้ช่วย AI",
+    "Free-tier limit reached for now - wait a minute and try again.": "ใช้โควตาฟรีหมดชั่วคราว รอสักครู่แล้วลองใหม่",
+    "The AI service is busy right now - try again in a moment.": "บริการ AI ไม่ว่างตอนนี้ ลองใหม่อีกครั้ง",
+    "Test connection": "ทดสอบการเชื่อมต่อ", "Remove saved key": "ลบ key ที่บันทึกไว้", "Testing…": "กำลังทดสอบ…",
+    "No saved key for this provider": "ยังไม่ได้บันทึก key ของผู้ให้บริการนี้", "Saved key removed": "ลบ key แล้ว",
+    "Free keys: Gemini → aistudio.google.com/apikey · Groq → console.groq.com/keys\n"
+    "Keys are encrypted for this Windows user and kept outside the database and its backups.":
+        "ขอ key ฟรี: Gemini → aistudio.google.com/apikey · Groq → console.groq.com/keys\n"
+        "key ถูกเข้ารหัสเฉพาะผู้ใช้ Windows คนนี้ และเก็บแยกจากฐานข้อมูลและไฟล์สำรอง",
     # store / validation messages
     "All lots for this vehicle type are full": "ทุกลานของรถประเภทนี้เต็มแล้ว", "Unknown payment method": "ไม่รู้จักวิธีชำระเงินนี้",
     "Amounts cannot be negative": "ยอดเงินติดลบไม่ได้", "Amount cannot be negative": "ยอดเงินติดลบไม่ได้",
@@ -222,6 +236,9 @@ TH_PATTERNS = [
     (r"Delete (.+)\? \(Accounts with history can only be deactivated\.\)", r"ลบ \1? (บัญชีที่มีประวัติทำได้แค่ปิดการใช้งาน)"),
     (r"Hours overlap the existing band (.+)", r"ช่วงชั่วโมงซ้อนกับช่วงเดิม \1"),
     (r"Something went wrong: (.+)", r"เกิดข้อผิดพลาด: \1"),
+    (r"API key · (.+): saved \((.+)\)", r"API key · \1: บันทึกแล้ว (\2)"),
+    (r"API key · (.+): not saved", r"API key · \1: ยังไม่ได้บันทึก"),
+    (r"Connected · (.+)", r"เชื่อมต่อได้ · \1"),
 ]
 _COMPILED = [(re.compile(p, re.S), r) for p, r in TH_PATTERNS]
 _ICON = re.compile(r"^(\s*\S\s{3})(.+)$")   # sidebar buttons look like "  ◎   Overview"

@@ -2,13 +2,14 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog
 
 import customtkinter as ctk
 
-from ... import assistant, db, promptpay
+from ... import assistant, db, promptpay, secrets_store
 from ...db import Database, backup_db, restore_db
 from .. import theme as ui
 
@@ -45,8 +46,8 @@ class SettingsPage:
             ui.set_text(e, values[key])
             self.entries[key] = e
         ui.section(form, "AI assistant")
-        ui.label(form, "Provider (auto = Gemini if GEMINI_API_KEY is set, then Claude, then OpenAI-compatible)")
-        self.provider = ui.Dropdown(form, list(assistant.PROVIDERS))
+        ui.label(form, "Provider (auto = Gemini if a Gemini key is set, then Claude, then OpenAI-compatible)")
+        self.provider = ui.Dropdown(form, list(assistant.PROVIDERS), lambda _: self.show_key_state())
         self.provider.set(values["ai_provider"] if values["ai_provider"] in assistant.PROVIDERS else "auto")
         self.provider.pack(fill="x", padx=18)
         for key, text in (("ai_model", "Model (blank = default: Gemini " + assistant.DEFAULT_MODELS["gemini"] + ")"),
@@ -55,10 +56,18 @@ class SettingsPage:
             e = ui.entry(form, text)
             ui.set_text(e, values[key])
             self.entries[key] = e
-        ctk.CTkLabel(form, text="API keys are read from environment variables (GEMINI_API_KEY, AI_API_KEY, "
-                                "ANTHROPIC_API_KEY) and are never stored in the database.",
+        self.key_label = ctk.CTkLabel(form, text="", font=(ui.FONT, 14), text_color=ui.TEXT, anchor="w")
+        self.key_label.pack(fill="x", padx=18, pady=(10, 2))
+        self.e_key = ctk.CTkEntry(form, height=38, font=(ui.FONT, 14), show="•", border_color=ui.LINE, fg_color="#F8FAFC",
+                                  placeholder_text="Paste a new key (leave blank to keep the saved one)")
+        self.e_key.pack(fill="x", padx=18)
+        ui.buttons(form, [("Test connection", self.test_ai, ui.BLUE), ("Remove saved key", self.remove_key, ui.GRAY)])
+        self.ai_msg = ui.status(form, wrap=520)
+        ctk.CTkLabel(form, text="Free keys: Gemini → aistudio.google.com/apikey · Groq → console.groq.com/keys\n"
+                                "Keys are encrypted for this Windows user and kept outside the database and its backups.",
                      font=(ui.FONT, 12), text_color=ui.GRAY, wraplength=520, justify="left").pack(anchor="w", padx=18,
-                                                                                                  pady=(6, 0))
+                                                                                                  pady=(2, 0))
+        self.show_key_state()
         ui.button(form, "Save settings", self.save, ui.GREEN).pack_configure(pady=(18, 4))
         self.msg = ui.status(form, wrap=520)
 
@@ -106,8 +115,60 @@ class SettingsPage:
         except ValueError as err:
             return ui.message(self.msg, str(err), ok=False)
         self.db.save_settings(values, self.app.staff_id)
+        if self.e_key.get().strip():
+            self.store_key(self.e_key.get().strip())
         self.app.assistant_stale = True   # the AI page rebuilds its client with the new settings
         ui.message(self.msg, "Settings saved - pages pick them up the next time they open")
+
+    # ------------------------------------------------------------------ AI key
+    def key_provider(self):
+        """Which provider a typed key belongs to ('auto' means Gemini, the free default)."""
+        p = self.provider.get()
+        return "gemini" if p == "auto" else p
+
+    def show_key_state(self):
+        p = self.key_provider()
+        saved = secrets_store.load_key(p)
+        name = {"gemini": "Gemini", "openai": "OpenAI-compatible", "claude": "Claude"}[p]
+        self.key_label.configure(text=f"API key · {name}: " + (f"saved ({secrets_store.mask(saved)})" if saved
+                                                                  else "not saved"))
+
+    def store_key(self, key):
+        p = self.key_provider()
+        secrets_store.save_key(p, key)
+        conn = self.db.connect()
+        with conn:
+            Database.log(conn, self.app.staff_id, "ai.key_saved", p)   # the key itself is never logged
+        conn.close()
+        self.e_key.delete(0, "end")
+        self.show_key_state()
+        self.app.assistant_stale = True
+
+    def remove_key(self):
+        p = self.key_provider()
+        if not secrets_store.load_key(p):
+            return ui.message(self.ai_msg, "No saved key for this provider", ok=False)
+        secrets_store.delete_key(p)
+        conn = self.db.connect()
+        with conn:
+            Database.log(conn, self.app.staff_id, "ai.key_removed", p)
+        conn.close()
+        self.show_key_state()
+        self.app.assistant_stale = True
+        ui.message(self.ai_msg, "Saved key removed")
+
+    def test_ai(self):
+        provider, key = self.provider.get(), self.e_key.get().strip() or None
+        model, url = self.entries["ai_model"].get().strip() or None, self.entries["ai_base_url"].get().strip() or None
+        ui.message(self.ai_msg, "Testing…")
+
+        def work():
+            ok, text = assistant.test_connection(provider, model, url, key)
+            try:
+                self.ai_msg.after(0, lambda: ui.message(self.ai_msg, ("Connected · " + text) if ok else text, ok=ok))
+            except Exception:
+                pass   # page closed while testing
+        threading.Thread(target=work, daemon=True).start()
 
     def backup(self):
         path = backup_db(label=f"manual_{datetime.now():%Y%m%d_%H%M%S}")
