@@ -1,0 +1,119 @@
+import os
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog
+
+import customtkinter as ctk
+
+from ... import db, promptpay
+from ...db import Database, backup_db, restore_db
+from .. import theme as ui
+
+FIELDS = [  # key, label, kind
+    ("site_name", "Site name (printed on tickets)", str),
+    ("site_address", "Address", str),
+    ("tax_id", "Tax ID (optional)", str),
+    ("receipt_footer", "Receipt footer", str),
+    ("currency", "Currency label", str),
+    ("promptpay_id", "PromptPay ID for QR payments (mobile / tax ID)", str),
+    ("lost_ticket_fine", "Lost-ticket fee", float),
+    ("round_up_minutes", "Round up to the next hour after (minutes)", int),
+    ("overstay_hours", "Overstay warning after (hours)", float),
+    ("backup_keep_days", "Daily backups to keep", int),
+]
+
+
+class SettingsPage:
+    def __init__(self, parent, app):
+        self.db, self.app = Database(), app
+        self.entries = {}
+        self.build(parent)
+
+    def build(self, parent):
+        ui.header(parent, "Settings", "Site details, pricing rules, payments and backups")
+        body = ctk.CTkFrame(parent, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=20, pady=(8, 20))
+        form = ctk.CTkScrollableFrame(body, fg_color=ui.CARD, corner_radius=14, border_width=1, border_color=ui.LINE)
+        form.pack(side="left", fill="both", expand=True, padx=8)
+        values = self.db.settings()
+        ui.section(form, "Site & pricing")
+        for key, text, _ in FIELDS:
+            e = ui.entry(form, text)
+            ui.set_text(e, values[key])
+            self.entries[key] = e
+        ui.button(form, "Save settings", self.save, ui.GREEN).pack_configure(pady=(18, 4))
+        self.msg = ui.status(form, wrap=520)
+
+        side = ui.card(body, side="left", fill="y", padx=8)
+        side.configure(width=330)
+        side.pack_propagate(False)
+        ui.section(side, "Database")
+        ctk.CTkLabel(side, text=f"File:\n{db.DB_PATH}", font=(ui.FONT, 12), text_color=ui.GRAY, wraplength=290,
+                     justify="left").pack(anchor="w", padx=18, pady=(4, 8))
+        ui.button(side, "Back up now", self.backup, ui.BLUE)
+        ui.button(side, "Restore from backup…", self.restore, ui.ORANGE)
+        ui.button(side, "Open data folder", self.open_folder, ui.GRAY)
+        ctk.CTkLabel(side, text="A daily backup is also made automatically every time the app starts.",
+                     font=(ui.FONT, 12), text_color=ui.GRAY, wraplength=290, justify="left").pack(anchor="w", padx=18,
+                                                                                                  pady=(8, 0))
+        self.side_msg = ui.status(side, wrap=280)
+
+    def save(self):
+        values = {}
+        try:
+            for key, text, kind in FIELDS:
+                raw = self.entries[key].get().strip()
+                if kind is not str:
+                    try:
+                        num = kind(raw)
+                    except ValueError:
+                        raise ValueError(f"'{text}' must be a number") from None
+                    if num < 0:
+                        raise ValueError(f"'{text}' cannot be negative")
+                    raw = str(num)
+                values[key] = raw
+            if not values["site_name"]:
+                raise ValueError("Site name cannot be empty")
+            if int(values["round_up_minutes"]) > 59:
+                raise ValueError("Round-up minutes must be between 0 and 59")
+            if values["promptpay_id"]:
+                promptpay.payload(values["promptpay_id"], 1)   # validates the format
+            if int(values["backup_keep_days"]) < 1:
+                raise ValueError("Keep at least 1 daily backup")
+        except ValueError as err:
+            return ui.message(self.msg, str(err), ok=False)
+        self.db.save_settings(values, self.app.staff_id)
+        ui.message(self.msg, "Settings saved - pages pick them up the next time they open")
+
+    def backup(self):
+        path = backup_db(label=f"manual_{datetime.now():%Y%m%d_%H%M%S}")
+        ui.message(self.side_msg, f"Saved {Path(path).name}")
+
+    def restore(self):
+        folder = Path(db.DB_PATH).parent / "backups"
+        path = filedialog.askopenfilename(initialdir=folder, filetypes=[("SQLite database", "*.db")])
+        if not path:
+            return
+        try:
+            conn = sqlite3.connect(path)
+            ok = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name = 'tickets'").fetchone()[0]
+            conn.close()
+            if not ok:
+                raise ValueError
+        except (sqlite3.DatabaseError, ValueError):
+            return ui.message(self.side_msg, "That file is not a parking database", ok=False)
+        if ui.confirm("Replace ALL current data with this backup?\nA safety copy of today's data is made first."):
+            restore_db(path)
+            Database().init_db()
+            ui.info("Backup restored. Please sign in again.")
+            self.app.logout()
+
+    def open_folder(self):
+        folder = str(Path(db.DB_PATH).parent)
+        if sys.platform == "win32":
+            os.startfile(folder)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", folder])
