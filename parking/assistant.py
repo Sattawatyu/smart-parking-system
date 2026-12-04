@@ -1,26 +1,46 @@
-"""AI assistant: Claude answers questions about the car park by calling read-only tools.
+"""AI assistant: an LLM answers questions about the car park by calling read-only tools.
 
 The model never writes to the database - every tool below only SELECTs. Cashiers get the
 operational tools; managers also get revenue and the activity log.
 
-Credentials: run `ant auth login` once (or set ANTHROPIC_API_KEY). Nothing is stored in the app.
+Three providers, chosen in Settings (``ai_provider``):
+
+* ``gemini``  - Google Gemini API. Has a free tier: create a key at https://aistudio.google.com/apikey
+                and set GEMINI_API_KEY. No extra package needed.
+* ``openai``  - any OpenAI-compatible endpoint (``ai_base_url``): Groq (free tier), OpenRouter
+                (free models), or Ollama / LM Studio running locally (free, offline). Key in AI_API_KEY.
+* ``claude``  - Anthropic Claude (paid). ``pip install anthropic`` then ``ant auth login``
+                (or set ANTHROPIC_API_KEY).
+* ``auto``    - (default) the first one that is configured, in the order gemini, claude, openai.
+
+API keys are read from environment variables only; they are never stored in the database.
 """
 import json
+import os
+import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta
 
 from .db import Database
 from .store import AuditStore, DashboardStore, LotStore, RateStore, ReportStore, like
 
-MODEL = "claude-opus-5-5"
 MAX_STEPS = 8   # tool rounds per question
+DEFAULT_MODELS = {"gemini": "gemini-3.5-flash-lite", "claude": "claude-opus-5-5", "openai": "llama-3.3-70b-versatile"}
+PROVIDERS = ("auto", "gemini", "openai", "claude")
 
 SYSTEM = """You are the assistant inside a parking-lot management app used at the front desk and by managers.
 Answer questions about the car park using the tools; never guess numbers - look them up.
 Be short and practical: staff read your reply between customers. Use plain sentences or a small list,
-amounts with the currency given by the tools, times as HH:MM. If the data cannot answer the question,
-say so and suggest which page of the app to use (Overview, Check-in, Check-out, Parking lots, Rates,
-Staff, Reports, Activity log, Settings). You cannot change data; tell the user which page to use instead.
+amounts with the currency given by the tools, times as HH:MM. No markdown tables or headings.
+Reply in the language the user writes in. If the data cannot answer the question, say so and suggest
+which page of the app to use (Overview, Check-in, Check-out, Parking lots, Rates, Staff, Reports,
+Activity log, Settings). You cannot change data; tell the user which page to use instead.
 Today is {today}. The signed-in user is {user} ({role})."""
+
+
+class AssistantError(Exception):
+    """A problem the user can act on (no key, rate limit, offline...). The message is shown as is."""
 
 
 # ---------------------------------------------------------------- tool implementations (read-only)
@@ -124,35 +144,258 @@ TOOLS = {  # name: (description, input schema, function, managers only)
 }
 
 
+def allowed_tools(role):
+    return [(name, desc, schema) for name, (desc, schema, _, managers_only) in TOOLS.items()
+            if role == "Manager" or not managers_only]
+
+
 def tool_definitions(role):
-    return [{"name": name, "description": desc, "input_schema": schema, "strict": True}
-            for name, (desc, schema, _, managers_only) in TOOLS.items() if role == "Manager" or not managers_only]
+    """Tool list in Anthropic format (also used by the tests)."""
+    return [{"name": n, "description": d, "input_schema": s, "strict": True} for n, d, s in allowed_tools(role)]
 
 
 def run_tool(name, args, role):
-    """Execute one tool call; errors go back to the model as an error result instead of crashing."""
+    """Execute one tool call -> (json text, is_error). Errors go back to the model instead of crashing."""
     entry = TOOLS.get(name)
     if entry is None or (entry[3] and role != "Manager"):
         return json.dumps({"error": "This tool is not available to your role."}), True
     try:
-        return json.dumps(entry[2](args), default=str), False
+        return json.dumps(entry[2](args or {}), default=str), False
     except Exception as err:   # bad input from the model, DB busy, ...
         return json.dumps({"error": f"{type(err).__name__}: {err}"}), True
 
 
-# ---------------------------------------------------------------- conversation
-class Assistant:
-    def __init__(self, user, role, client=None):
-        self.user, self.role = user, role
+# ---------------------------------------------------------------- providers
+def _post_json(url, body, headers, timeout=90, retries=2):
+    """POST JSON with the standard library; retries briefly when the service is busy."""
+    data = json.dumps(body).encode()
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **headers})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", "replace")[:400]
+            if err.code in (429, 500, 502, 503) and attempt < retries:
+                time.sleep(2 * (attempt + 1))
+                continue
+            if err.code in (401, 403):
+                raise AssistantError("The AI service rejected the API key. Check the key in the environment "
+                                     "variables, then restart the app.") from None
+            if err.code == 429:
+                raise AssistantError("Free-tier limit reached for now - wait a minute and try again.") from None
+            if err.code in (500, 502, 503):
+                raise AssistantError("The AI service is busy right now - try again in a moment.") from None
+            raise AssistantError(f"The AI service returned an error ({err.code}): {detail}") from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+            raise AssistantError(f"Cannot reach the AI service ({getattr(err, 'reason', err)}). "
+                                 "Check the internet connection (or that Ollama is running).") from None
+
+
+class GeminiBackend:
+    """Google Gemini REST API (generateContent with function calling). Free tier available."""
+    name = "Gemini"
+    URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+    def __init__(self, model=None, key=None):
+        self.model = model or DEFAULT_MODELS["gemini"]
+        self.key = key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         self.messages = []
+
+    @staticmethod
+    def _params(schema):
+        clean = {k: v for k, v in schema.items() if k != "additionalProperties"}
+        return clean if clean.get("properties") else None
+
+    def step(self, system, role):
+        if not self.key:
+            raise AssistantError("No Gemini API key. Create a free key at aistudio.google.com/apikey, set it as "
+                                 "the GEMINI_API_KEY environment variable and restart the app.")
+        decls = []
+        for name, desc, schema in allowed_tools(role):
+            d = {"name": name, "description": desc}
+            if self._params(schema):
+                d["parameters"] = self._params(schema)
+            decls.append(d)
+        body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": self.messages,
+                "tools": [{"functionDeclarations": decls}]}
+        data = _post_json(self.URL.format(model=self.model), body, {"x-goog-api-key": self.key})
+        cands = data.get("candidates") or []
+        if not cands or "content" not in cands[0]:
+            reason = (data.get("promptFeedback") or {}).get("blockReason") or (cands[0].get("finishReason") if cands else "")
+            return "Sorry - I can't answer that one" + (f" ({reason})." if reason else "."), []
+        content = cands[0]["content"]
+        content.setdefault("role", "model")
+        self.messages.append(content)          # keep parts as-is (thought signatures must go back unchanged)
+        parts = content.get("parts", [])
+        calls = [(p["functionCall"].get("id"), p["functionCall"]["name"], p["functionCall"].get("args") or {})
+                 for p in parts if "functionCall" in p]
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+        if cands[0].get("finishReason") == "MAX_TOKENS":
+            text += "\n\n(Answer cut short - please ask a narrower question.)"
+        return text, calls
+
+    def add_user(self, text):
+        self.messages.append({"role": "user", "parts": [{"text": text}]})
+
+    def add_results(self, results):
+        parts = []
+        for call_id, name, content, _ in results:
+            resp = {"name": name, "response": json.loads(content)}
+            if call_id:
+                resp["id"] = call_id
+            parts.append({"functionResponse": resp})
+        self.messages.append({"role": "user", "parts": parts})
+
+
+class OpenAICompatBackend:
+    """Any /chat/completions endpoint with tool calling: Groq, OpenRouter, Ollama, LM Studio..."""
+    name = "OpenAI-compatible"
+
+    def __init__(self, model=None, base_url=None, key=None):
+        self.base = (base_url or os.environ.get("AI_BASE_URL") or "https://api.groq.com/openai/v1").rstrip("/")
+        local = "localhost" in self.base or "127.0.0.1" in self.base
+        self.model = model or ("llama3.1" if local else DEFAULT_MODELS["openai"])
+        self.key = key or os.environ.get("AI_API_KEY") or os.environ.get("GROQ_API_KEY") or ("ollama" if local else "")
+        self.messages = []
+
+    def step(self, system, role):
+        if not self.key:
+            raise AssistantError("No API key for the OpenAI-compatible endpoint. Set AI_API_KEY (e.g. a free Groq "
+                                 "key from console.groq.com) and restart the app.")
+        tools = [{"type": "function", "function": {"name": n, "description": d, "parameters": s}}
+                 for n, d, s in allowed_tools(role)]
+        body = {"model": self.model, "messages": [{"role": "system", "content": system}] + self.messages,
+                "tools": tools}
+        data = _post_json(f"{self.base}/chat/completions", body, {"Authorization": f"Bearer {self.key}"})
+        choice = data["choices"][0]
+        msg = choice["message"]
+        self.messages.append({k: v for k, v in msg.items() if k in ("role", "content", "tool_calls") and v is not None})
+        calls = []
+        for c in msg.get("tool_calls") or []:
+            try:
+                args = json.loads(c["function"].get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {"__invalid__": c["function"].get("arguments")}
+            calls.append((c["id"], c["function"]["name"], args))
+        text = (msg.get("content") or "").strip()
+        if choice.get("finish_reason") == "length":
+            text += "\n\n(Answer cut short - please ask a narrower question.)"
+        return text, calls
+
+    def add_user(self, text):
+        self.messages.append({"role": "user", "content": text})
+
+    def add_results(self, results):
+        for call_id, _name, content, _ in results:
+            self.messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
+
+
+class ClaudeBackend:
+    """Anthropic Claude via the official SDK (paid)."""
+    name = "Claude"
+
+    def __init__(self, model=None, client=None):
+        self.model = model or DEFAULT_MODELS["claude"]
         self._client = client
+        self.messages = []
 
     @property
     def client(self):
         if self._client is None:
-            import anthropic  # optional dependency, imported only when the assistant is used
+            try:
+                import anthropic
+            except ImportError:
+                raise AssistantError("Claude needs the SDK: pip install anthropic, then restart the app.") from None
             self._client = anthropic.Anthropic()
         return self._client
+
+    def step(self, system, role):
+        try:
+            response = self.client.beta.messages.create(
+                model=self.model,
+                max_tokens=16000,
+                system=system,
+                tools=tool_definitions(role),
+                messages=self.messages,
+                output_config={"effort": "medium"},
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
+            )
+        except Exception as err:
+            raise self._explain(err) from err
+        # keep the full content (thinking, tool calls, fallback markers) so the history stays valid
+        self.messages.append({"role": "assistant", "content": response.content})
+        if response.stop_reason == "refusal":
+            return "Sorry - I can't help with that request.", []
+        calls = [(b.id, b.name, b.input) for b in response.content if b.type == "tool_use"]
+        text = "".join(b.text for b in response.content if b.type == "text").strip()
+        if response.stop_reason == "max_tokens":
+            text += "\n\n(Answer cut short - please ask a narrower question.)"
+        return text, calls if response.stop_reason == "tool_use" else []
+
+    @staticmethod
+    def _explain(err):
+        try:
+            import anthropic
+        except ImportError:
+            return err
+        if isinstance(err, anthropic.AuthenticationError) or "credential" in str(err).lower():
+            return AssistantError("Not signed in to Claude. Run `ant auth login` (or set ANTHROPIC_API_KEY) and "
+                                  "restart the app.")
+        if isinstance(err, anthropic.RateLimitError):
+            return AssistantError("Too many requests right now - wait a moment and try again.")
+        if isinstance(err, anthropic.APIConnectionError):
+            return AssistantError("No connection to the AI service. Check the internet connection.")
+        if isinstance(err, anthropic.APIStatusError):
+            return AssistantError(f"The AI service returned an error ({err.status_code}). Try again shortly.")
+        return err
+
+    def add_user(self, text):
+        self.messages.append({"role": "user", "content": text})
+
+    def add_results(self, results):
+        self.messages.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": call_id, "content": content, "is_error": is_error}
+            for call_id, _name, content, is_error in results]})
+
+
+def make_backend(provider=None, model=None, base_url=None):
+    """Build the backend named in Settings; 'auto' picks the first provider that is configured."""
+    settings = Database().settings()
+    provider = (provider or settings.get("ai_provider") or "auto").lower()
+    model = model or settings.get("ai_model") or None
+    base_url = base_url or settings.get("ai_base_url") or None
+    if provider == "auto":
+        if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+            provider = "gemini"
+        elif os.environ.get("ANTHROPIC_API_KEY"):
+            provider = "claude"
+        elif base_url or os.environ.get("AI_BASE_URL") or os.environ.get("AI_API_KEY") or os.environ.get("GROQ_API_KEY"):
+            provider = "openai"
+        else:
+            provider = "gemini"   # free; its error message explains how to get a key
+    if provider == "claude":
+        return ClaudeBackend(model)
+    if provider == "openai":
+        return OpenAICompatBackend(model, base_url)
+    return GeminiBackend(model)
+
+
+# ---------------------------------------------------------------- conversation
+class Assistant:
+    def __init__(self, user, role, backend=None, client=None):
+        self.user, self.role = user, role
+        self.backend = backend or (ClaudeBackend(client=client) if client is not None else make_backend())
+        self.transcript = []   # (who, text) for redrawing the chat
+
+    @property
+    def messages(self):
+        return self.backend.messages
+
+    @property
+    def provider(self):
+        return f"{self.backend.name} · {self.backend.model}"
 
     def ask(self, question, on_tool=None):
         """Send one question; runs the tool loop and returns the reply text.
@@ -168,42 +411,25 @@ class Assistant:
         if answer is None:
             del self.messages[start:]
             return "That needed too many lookups - please ask a more specific question."
+        self.transcript += [("me", question), ("bot", answer)]
         return answer
 
     def _turn(self, question, on_tool):
-        self.messages.append({"role": "user", "content": question})
+        self.backend.add_user(question)
         system = SYSTEM.format(today=datetime.now().strftime("%A %d %B %Y, %H:%M"), user=self.user, role=self.role)
-        tools = tool_definitions(self.role)
         for _ in range(MAX_STEPS):
-            response = self.client.beta.messages.create(
-                model=MODEL,
-                max_tokens=16000,
-                system=system,
-                tools=tools,
-                messages=self.messages,
-                output_config={"effort": "medium"},
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-            )
-            # keep the full content (thinking, tool calls, fallback markers) so the history stays valid
-            self.messages.append({"role": "assistant", "content": response.content})
-            if response.stop_reason == "refusal":
-                return "Sorry - I can't help with that request."
-            if response.stop_reason != "tool_use":
-                text = "".join(b.text for b in response.content if b.type == "text").strip()
-                if response.stop_reason == "max_tokens":
-                    text += "\n\n(Answer cut short - please ask a narrower question.)"
+            text, calls = self.backend.step(system, self.role)
+            if not calls:
                 return text or "(no answer)"
             results = []
-            for block in response.content:
-                if block.type == "tool_use":
-                    if on_tool:
-                        on_tool(block.name)
-                    content, is_error = run_tool(block.name, block.input, self.role)
-                    results.append({"type": "tool_result", "tool_use_id": block.id, "content": content,
-                                    "is_error": is_error})
-            self.messages.append({"role": "user", "content": results})
+            for call_id, name, args in calls:
+                if on_tool:
+                    on_tool(name)
+                content, is_error = run_tool(name, args, self.role)
+                results.append((call_id, name, content, is_error))
+            self.backend.add_results(results)
         return None
 
     def reset(self):
-        self.messages = []
+        self.backend.messages.clear()
+        self.transcript = []

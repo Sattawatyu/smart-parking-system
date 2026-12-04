@@ -1,9 +1,9 @@
-import importlib.util
 import threading
 
 import customtkinter as ctk
 
-from ...assistant import Assistant
+from ...assistant import Assistant, AssistantError
+from ...i18n import Raw, t
 from .. import theme as ui
 
 SUGGESTIONS = {
@@ -12,30 +12,28 @@ SUGGESTIONS = {
     "Manager": ["How much did we make this week, by cashier?", "Which lot is fullest right now?",
                 "Any voids or amount corrections today?", "Car vs motorcycle revenue, 30 days"],
 }
-SETUP = ("The assistant uses Claude by Anthropic.\n\n"
-         "1.  pip install anthropic\n"
-         "2.  Sign in once:  ant auth login\n"
-         "     (or set the ANTHROPIC_API_KEY environment variable)\n"
-         "3.  Restart the app.\n\n"
-         "It only reads data - it cannot change tickets, payments or settings.")
-
 LABELS = {"get_occupancy": "occupancy", "find_vehicle": "tickets", "quote_fee": "rates", "get_rates": "rates",
           "get_overstays": "overstays", "get_revenue": "revenue", "get_activity_log": "activity log"}
 
 
 class AssistantPage:
-    """Chat with Claude about the car park. Answers come from live data via read-only tools."""
+    """Chat with an LLM about the car park. Answers come from live data via read-only tools."""
 
     def __init__(self, parent, app):
         self.app, self.parent = app, parent
-        if not hasattr(app, "assistant") or app.assistant.user != app.staff_name:
+        old = getattr(app, "assistant", None)
+        if old is None or old.user != app.staff_name or getattr(app, "assistant_stale", False):
             app.assistant = Assistant(app.staff_name, app.role)   # one conversation per sign-in
+            if old is not None and old.user == app.staff_name:
+                app.assistant.transcript = old.transcript          # AI settings changed: keep what is on screen
+        app.assistant_stale = False
         self.bot = app.assistant
         self.busy = False
         self.build(parent)
 
     def build(self, parent):
-        head = ui.header(parent, "AI assistant", "Ask in plain words · answers are looked up live · read-only")
+        head = ui.header(parent, "AI assistant",
+                         f"Ask in plain words · answers are looked up live · read-only  ·  {self.bot.provider}")
         ctk.CTkButton(head, text="New chat", width=100, height=32, fg_color=ui.GRAY, hover_color=ui.DARK,
                       font=(ui.FONT, 13, "bold"), command=self.new_chat).place(relx=1, rely=0.5, anchor="e")
         box = ui.card(parent, fill="both", expand=True, padx=28, pady=(8, 8))
@@ -46,7 +44,7 @@ class AssistantPage:
         chips.pack(fill="x", padx=28)
         for q in SUGGESTIONS.get(self.app.role, SUGGESTIONS["Cashier"]):
             ctk.CTkButton(chips, text=q, height=30, corner_radius=15, fg_color=ui.SOFT[ui.BLUE], text_color=ui.BLUE,
-                          hover_color="#E0E7FF", font=(ui.FONT, 13), command=lambda q=q: self.send(q)).pack(
+                          hover_color="#E0E7FF", font=(ui.FONT, 13), command=lambda q=q: self.send(t(q))).pack(
                 side="left", padx=(0, 8), pady=4)
         row = ctk.CTkFrame(parent, fg_color="transparent")
         row.pack(fill="x", padx=28, pady=(6, 20))
@@ -57,12 +55,6 @@ class AssistantPage:
                                       hover_color=ui.DARK, font=(ui.FONT, 15, "bold"), command=self.send)
         self.send_btn.pack(side="left", padx=(10, 0))
         self.entry.bind("<Return>", lambda _: self.send())
-
-        if importlib.util.find_spec("anthropic") is None:   # cheap check; the SDK is imported on first question
-            self.bubble(SETUP, "bot", error=True)
-            self.entry.configure(state="disabled")
-            self.send_btn.configure(state="disabled")
-            return
         self.replay()
         self.entry.focus()
 
@@ -72,7 +64,7 @@ class AssistantPage:
         wrap = ctk.CTkFrame(self.chat, fg_color="transparent")
         wrap.pack(fill="x", pady=5)
         color = ui.BLUE if mine else (ui.SOFT[ui.RED] if error else "#F1F5F9")
-        lbl = ctk.CTkLabel(wrap, text=text, font=(ui.FONT, 14), justify="left", wraplength=640, corner_radius=14,
+        lbl = ctk.CTkLabel(wrap, text=Raw(text), font=(ui.FONT, 14), justify="left", wraplength=640, corner_radius=14,
                            fg_color=color, text_color="white" if mine else (ui.RED if error else ui.DARK),
                            padx=14, pady=10, anchor="w")
         lbl.pack(side="right" if mine else "left", padx=8)
@@ -81,18 +73,11 @@ class AssistantPage:
 
     def replay(self):
         """Show the earlier turns of this sign-in's conversation after switching pages."""
-        shown = False
-        for m in self.bot.messages:
-            if m["role"] == "user" and isinstance(m["content"], str):
-                self.bubble(m["content"], "me")
-                shown = True
-            elif m["role"] == "assistant":
-                text = "".join(getattr(b, "text", "") for b in m["content"] if getattr(b, "type", "") == "text").strip()
-                if text:
-                    self.bubble(text, "bot")
-        if not shown:
-            self.bubble(f"Hi {self.app.staff_name}! Ask me about free spaces, a plate, fees"
-                        + (", revenue or the activity log." if self.app.role == "Manager" else " or overstays."), "bot")
+        for who, text in self.bot.transcript:
+            self.bubble(text, who)
+        if not self.bot.transcript:
+            self.bubble(t(f"Hi {self.app.staff_name}! Ask me about free spaces, a plate, fees"
+                          + (", revenue or the activity log." if self.app.role == "Manager" else " or overstays.")), "bot")
 
     # ------------------------------------------------------------------ sending
     def send(self, text=None):
@@ -108,11 +93,13 @@ class AssistantPage:
 
     def work(self, q):
         def on_tool(name):
-            self.later(lambda: self.thinking.configure(text=f"Checking {LABELS.get(name, name)}…"))
+            self.later(lambda: self.thinking.configure(text=t(f"Checking {LABELS.get(name, name)}…")))
         try:
             answer, error = self.bot.ask(q, on_tool), False
+        except AssistantError as err:
+            answer, error = t(str(err)), True
         except Exception as err:
-            answer, error = self.explain(err), True
+            answer, error = f"Something went wrong: {type(err).__name__}: {err}", True
         self.later(lambda: self.done(answer, error))
 
     def later(self, fn):
@@ -129,20 +116,6 @@ class AssistantPage:
         self.busy = False
         self.send_btn.configure(state="normal", text="Send  ➤")
         self.entry.focus()
-
-    @staticmethod
-    def explain(err):
-        import anthropic
-        if isinstance(err, anthropic.AuthenticationError) or "credential" in str(err).lower() \
-                or "api_key" in str(err).lower():
-            return "Not signed in to Claude.\n\n" + SETUP
-        if isinstance(err, anthropic.RateLimitError):
-            return "Too many requests right now - wait a moment and try again."
-        if isinstance(err, anthropic.APIConnectionError):
-            return "No connection to the AI service. Check the internet connection."
-        if isinstance(err, anthropic.APIStatusError):
-            return f"The AI service returned an error ({err.status_code}). Try again shortly."
-        return f"Something went wrong: {err}"
 
     def new_chat(self):
         if self.busy:

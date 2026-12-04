@@ -8,7 +8,7 @@ from tkinter import filedialog
 
 import customtkinter as ctk
 
-from ... import db, promptpay
+from ... import assistant, db, promptpay
 from ...db import Database, backup_db, restore_db
 from .. import theme as ui
 
@@ -44,6 +44,21 @@ class SettingsPage:
             e = ui.entry(form, text)
             ui.set_text(e, values[key])
             self.entries[key] = e
+        ui.section(form, "AI assistant")
+        ui.label(form, "Provider (auto = Gemini if GEMINI_API_KEY is set, then Claude, then OpenAI-compatible)")
+        self.provider = ui.Dropdown(form, list(assistant.PROVIDERS))
+        self.provider.set(values["ai_provider"] if values["ai_provider"] in assistant.PROVIDERS else "auto")
+        self.provider.pack(fill="x", padx=18)
+        for key, text in (("ai_model", "Model (blank = default: Gemini " + assistant.DEFAULT_MODELS["gemini"] + ")"),
+                          ("ai_base_url", "OpenAI-compatible URL (Groq: https://api.groq.com/openai/v1 · "
+                                          "Ollama: http://localhost:11434/v1)")):
+            e = ui.entry(form, text)
+            ui.set_text(e, values[key])
+            self.entries[key] = e
+        ctk.CTkLabel(form, text="API keys are read from environment variables (GEMINI_API_KEY, AI_API_KEY, "
+                                "ANTHROPIC_API_KEY) and are never stored in the database.",
+                     font=(ui.FONT, 12), text_color=ui.GRAY, wraplength=520, justify="left").pack(anchor="w", padx=18,
+                                                                                                  pady=(6, 0))
         ui.button(form, "Save settings", self.save, ui.GREEN).pack_configure(pady=(18, 4))
         self.msg = ui.status(form, wrap=520)
 
@@ -81,11 +96,17 @@ class SettingsPage:
                 raise ValueError("Round-up minutes must be between 0 and 59")
             if values["promptpay_id"]:
                 promptpay.payload(values["promptpay_id"], 1)   # validates the format
+            values["ai_provider"] = self.provider.get()
+            for key in ("ai_model", "ai_base_url"):
+                values[key] = self.entries[key].get().strip()
+            if values["ai_base_url"] and not values["ai_base_url"].startswith(("http://", "https://")):
+                raise ValueError("The AI URL must start with http:// or https://")
             if int(values["backup_keep_days"]) < 1:
                 raise ValueError("Keep at least 1 daily backup")
         except ValueError as err:
             return ui.message(self.msg, str(err), ok=False)
         self.db.save_settings(values, self.app.staff_id)
+        self.app.assistant_stale = True   # the AI page rebuilds its client with the new settings
         ui.message(self.msg, "Settings saved - pages pick them up the next time they open")
 
     def backup(self):

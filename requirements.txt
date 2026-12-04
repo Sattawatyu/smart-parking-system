@@ -1,4 +1,4 @@
 customtkinter>=5.2
 qrcode>=7.4
 pillow>=10.0
-anthropic>=1.1   # optional: AI assistant page
+# optional, only for the Claude provider:  pip install anthropic

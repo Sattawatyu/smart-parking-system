@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import datetime, timedelta
 
@@ -268,3 +269,77 @@ def test_assistant_failed_turn_is_rolled_back():
     with pytest.raises(ConnectionError):
         bot.ask("hello")
     assert bot.messages == []
+
+
+def test_gemini_backend_function_calling(monkeypatch):
+    from parking import assistant
+    TicketStore().insert("GM 4242", CAR, 1)
+    sent = []
+    replies = [
+        {"candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "find_vehicle", "args": {"query": "gm4242"}}, "thoughtSignature": "sig"}]},
+            "finishReason": "STOP"}]},
+        {"candidates": [{"content": {"role": "model", "parts": [{"text": "GM 4242 is in Lot A."}]},
+                         "finishReason": "STOP"}]},
+    ]
+
+    def fake_post(url, body, headers, **_):
+        sent.append(json.loads(json.dumps(body)))
+        return replies.pop(0)
+
+    monkeypatch.setattr(assistant, "_post_json", fake_post)
+    bot = assistant.Assistant("Tester", "Cashier", backend=assistant.GeminiBackend(key="test"))
+    assert bot.ask("where is gm4242") == "GM 4242 is in Lot A."
+    names = [d["name"] for d in sent[0]["tools"][0]["functionDeclarations"]]
+    assert "get_revenue" not in names and "find_vehicle" in names
+    assert sent[1]["contents"][1]["parts"][0]["thoughtSignature"] == "sig"      # signature sent back unchanged
+    result = sent[1]["contents"][2]["parts"][0]["functionResponse"]
+    assert result["name"] == "find_vehicle" and result["response"]["matches"][0]["plate"] == "GM 4242"
+    assert bot.transcript == [("me", "where is gm4242"), ("bot", "GM 4242 is in Lot A.")]
+
+
+def test_gemini_without_key_explains_setup():
+    from parking import assistant
+    bot = assistant.Assistant("Tester", "Cashier", backend=assistant.GeminiBackend(key=""))
+    bot.backend.key = None
+    with pytest.raises(assistant.AssistantError, match="GEMINI_API_KEY"):
+        bot.ask("hi")
+    assert bot.messages == []
+
+
+def test_openai_compatible_backend(monkeypatch):
+    from parking import assistant
+    replies = [
+        {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "get_occupancy", "arguments": "{}"}}]}}]},
+        {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Lot A has 20 free."}}]},
+    ]
+    sent = []
+    monkeypatch.setattr(assistant, "_post_json", lambda url, body, headers, **_: (sent.append(body), replies.pop(0))[1])
+    backend = assistant.OpenAICompatBackend(base_url="http://localhost:11434/v1")
+    bot = assistant.Assistant("Tester", "Manager", backend=backend)
+    assert bot.ask("free spaces?") == "Lot A has 20 free."
+    tool_msg = sent[1]["messages"][-1]
+    assert tool_msg["role"] == "tool" and tool_msg["tool_call_id"] == "c1" and "Lot A" in tool_msg["content"]
+
+
+def test_i18n_exact_pattern_and_raw():
+    from parking import i18n
+    try:
+        i18n.set_lang("th")
+        assert i18n.t("Check-out") == "รถออก / ชำระเงิน"
+        assert i18n.t("  ◎   Overview") == "  ◎   ภาพรวม"                       # sidebar button with icon
+        assert i18n.t("12 car(s) parked") == "จอดอยู่ 12 คัน"
+        assert i18n.t("Lot A") == "Lot A"                                       # data stays as is
+        assert i18n.t(i18n.Raw("Change the rate")) == "Change the rate"          # chat text is never translated
+        i18n.set_lang("en")
+        assert i18n.t("Check-out") == "Check-out"
+    finally:
+        i18n.set_lang("en")
+
+
+def test_language_switch_is_not_audited():
+    d = Database()
+    before = len(AuditStore().select("", limit=500))
+    d.save_settings({"language": "th"}, None, log=False)
+    assert d.setting("language") == "th" and len(AuditStore().select("", limit=500)) == before

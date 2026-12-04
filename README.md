@@ -4,13 +4,14 @@
   <a href="../../actions/workflows/ci.yml"><img src="../../actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/database-SQLite-003B57?logo=sqlite&logoColor=white" alt="SQLite">
-  <img src="https://img.shields.io/badge/AI-Claude-D97757" alt="Claude">
+  <img src="https://img.shields.io/badge/AI-Gemini%20(free)%20%C2%B7%20Claude%20%C2%B7%20Ollama-6366F1" alt="AI">
+  <img src="https://img.shields.io/badge/UI-English%20%7C%20%E0%B9%84%E0%B8%97%E0%B8%A2-0EA5E9" alt="English | Thai">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
 </p>
 
 # Smart Parking
 
-A desktop app for running a car park. It handles check-in and check-out, hourly fees, QR tickets and PromptPay payments, live occupancy, shift reports and an audit trail. It also has an **AI assistant**: staff can ask questions in plain words, and it answers from the live data.
+A desktop app for running a car park. It handles check-in and check-out, hourly fees, QR tickets and PromptPay payments, live occupancy, shift reports and an audit trail. It also has an **AI assistant**: staff can ask questions in plain words, in English or Thai, and it answers from the live data. The assistant can run on a free API.
 
 It started as a CS430 (Database Systems) group project and was then hardened for real use. Business rules are enforced inside the database by SQLite triggers, so they can't be bypassed from the UI. Passwords are hashed, roles control what each person sees, there are automatic backups, and every sensitive action is logged.
 
@@ -27,7 +28,8 @@ It started as a CS430 (Database Systems) group project and was then hardened for
 | **Staff & security** | PBKDF2 password hashing and a forced password change on first sign-in. Sign-in locks for 30 s after 5 wrong attempts. Manager and Cashier roles. |
 | **Activity log** | Every void, amount correction, lost-ticket fee, failed sign-in and settings change is recorded with the user and time. |
 | **Backups** | Automatic daily backup on start-up (14 kept), manual backup, and restore from backup. |
-| **✦ AI assistant** | *"Where is AB 1234?"*, *"Any cars over 24 h?"*, *"How much did we make this week by cashier?"* The answers come from the database through read-only tools. |
+| **✦ AI assistant** | *"Where is AB 1234?"*, *"Any cars over 24 h?"*, *"สัปดาห์นี้รายได้เท่าไหร่"* The answers come from the database through read-only tools. Runs on **Gemini (free tier)**, Groq or Ollama (free), or Claude. |
+| **English / ไทย** | One click in the sidebar or on the sign-in screen switches the whole interface between English and Thai. |
 
 ## Screenshots
 
@@ -45,9 +47,13 @@ It started as a CS430 (Database Systems) group project and was then hardened for
 | ![Sign-in](docs/images/01_login.png) | ![Check-in](docs/images/03_checkin.png) |
 | ![Parking lots](docs/images/06_parking_lots.png) | ![Rates](docs/images/07_rates.png) |
 | ![Staff](docs/images/08_staff.png) | ![Activity log](docs/images/10_activity_log.png) |
-| ![Settings](docs/images/11_settings.png) | |
+| ![Settings](docs/images/11_settings.png) | ![Thai check-out](docs/images/13_thai_checkout.png) |
 
 </details>
+
+**ภาษาไทย:** press **🌐 ภาษาไทย** in the sidebar.
+
+![Thai interface](docs/images/12_thai_overview.png)
 
 > The AI screenshot shows an example conversation. Its figures are the real tool results on the demo database.
 
@@ -78,7 +84,7 @@ PARKING_DB=data/demo.db python run.py       # PowerShell: $env:PARKING_DB="data/
 
 ## AI assistant
 
-The **AI assistant** page uses [Claude](https://www.anthropic.com/claude) with tool use. Claude never sees the database directly. It can only call these read-only functions:
+The **AI assistant** page answers questions using tool calls. The model never sees the database directly. It can only call these read-only functions:
 
 | Tool | Who | What it returns |
 |---|---|---|
@@ -91,14 +97,19 @@ The **AI assistant** page uses [Claude](https://www.anthropic.com/claude) with t
 
 None of these tools can write, so the assistant can't change tickets, payments or settings. A Cashier's request never includes the manager tools, and the server-side check refuses them as well. Each sign-in has its own conversation.
 
-**Setup (optional; the rest of the app works without it):**
+### Choose a provider (Settings → AI assistant)
 
-```bash
-pip install anthropic
-ant auth login            # or set the ANTHROPIC_API_KEY environment variable
+| Provider | Cost | Setup |
+|---|---|---|
+| **Gemini** (default) | **free tier** | Create a key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey) and set `GEMINI_API_KEY`. No extra package. Default model `gemini-3.5-flash-lite`, usually 2–10 s per answer. |
+| **OpenAI-compatible** | free options | **Groq** (free tier): URL `https://api.groq.com/openai/v1` and `AI_API_KEY`. **Ollama** (free, offline, runs on your PC): `ollama pull llama3.1` and URL `http://localhost:11434/v1`. OpenRouter and LM Studio work the same way. |
+| **Claude** | paid | `pip install anthropic`, then `ant auth login` (or set `ANTHROPIC_API_KEY`). Default model `claude-opus-5-5`. |
+
+With **auto**, the app uses Gemini when `GEMINI_API_KEY` is set, then Claude, then the OpenAI-compatible URL. API keys are read from environment variables only and are never stored in the database. On Windows:
+
+```powershell
+setx GEMINI_API_KEY "your-key"     # then restart the app
 ```
-
-The model is set in `parking/assistant.py` (`MODEL = "claude-opus-5-5"`). Each question costs a few API calls, billed to the Anthropic account you sign in with.
 
 ## Using it for real
 
@@ -119,10 +130,11 @@ parking/
   security.py    PBKDF2 password hashing
   promptpay.py   PromptPay QR payload (EMVCo + CRC16)
   printing.py    80 mm ticket and receipt pages with QR codes
-  assistant.py   Claude tool-use loop and the read-only tools
+  assistant.py   AI tool-use loop (Gemini / OpenAI-compatible / Claude) and the read-only tools
+  i18n.py        English / Thai interface strings
   ui/            customtkinter app: theme, dialogs, one module per page
 scripts/seed_demo.py   demo database
-tests/                 pytest suite (fees, triggers, payments, auth, PromptPay, assistant)
+tests/                 pytest suite (fees, triggers, payments, auth, PromptPay, assistant, i18n)
 ```
 
 ## Development

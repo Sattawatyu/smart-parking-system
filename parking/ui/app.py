@@ -3,7 +3,7 @@ from datetime import datetime
 
 import customtkinter as ctk
 
-from .. import __version__
+from .. import __version__, i18n
 from ..db import Database, backup_db
 from ..store import StaffStore
 from . import theme as ui
@@ -42,7 +42,8 @@ class App(ctk.CTk):
         super().__init__()
         self.staff = StaffStore()
         self.site = Database().setting("site_name")
-        self.title(f"{self.site} · Parking Management")
+        self.current = None
+        self.title(i18n.t(f"{self.site} · Parking Management"))
         self.geometry("1360x800")
         self.minsize(1180, 700)
         self.configure(fg_color=ui.BG)
@@ -90,6 +91,7 @@ class App(ctk.CTk):
                 return self._open(n, page_class)
 
     def _open(self, name, page_class):
+        self.current = name
         for n, b in self.buttons.items():
             active = n == name
             b.configure(fg_color=ui.BLUE if active else "transparent", text_color="white" if active else "#CBD5E1")
@@ -97,6 +99,29 @@ class App(ctk.CTk):
         self.content = ctk.CTkFrame(self, fg_color=ui.BG, corner_radius=0)
         self.content.pack(side="left", fill="both", expand=True)
         page_class(self.content, self)
+
+    # ------------------------------------------------------------------ language
+    def lang_button(self, parent, dark=False, **pack):
+        """Button that switches English <-> Thai and redraws the current screen."""
+        other = "en" if i18n.lang() == "th" else "th"
+        label = i18n.Raw("🌐  " + i18n.LANGS[other])
+        b = ctk.CTkButton(parent, text=label, command=lambda: self.switch_language(other), height=32,
+                          corner_radius=16, font=(ui.FONT, 13, "bold"), width=130,
+                          fg_color=ui.SIDE_2 if dark else ui.SOFT[ui.BLUE], hover_color=ui.BLUE if dark else "#E0E7FF",
+                          text_color="white" if dark else ui.BLUE)
+        b.pack(**pack)
+        return b
+
+    def switch_language(self, code):
+        Database().save_settings({"language": code}, self.staff_id, log=False)
+        ui.use_language(code)
+        self.title(i18n.t(f"{self.site} · Parking Management"))
+        if self.staff_id is None:
+            return self.show_login()
+        page = self.current
+        self.show_main()
+        if page:
+            self.open_page(page)
 
     # ------------------------------------------------------------------ screens
     def clear(self):
@@ -124,7 +149,8 @@ class App(ctk.CTk):
 
         form = ctk.CTkFrame(box, fg_color="transparent", width=340)
         form.pack(side="left", fill="y", padx=44, pady=8)
-        ctk.CTkLabel(form, text="Sign in", font=(ui.FONT, 28, "bold"), text_color=ui.DARK).pack(anchor="w", pady=(70, 0))
+        self.lang_button(form, anchor="e", pady=(22, 0))
+        ctk.CTkLabel(form, text="Sign in", font=(ui.FONT, 28, "bold"), text_color=ui.DARK).pack(anchor="w", pady=(16, 0))
         ctk.CTkLabel(form, text="Start your shift", font=(ui.FONT, 14), text_color=ui.GRAY).pack(anchor="w", pady=(0, 18))
         kw = dict(width=300, height=46, font=(ui.FONT, 16), corner_radius=10, border_color=ui.LINE, fg_color="#F8FAFC",
                   text_color=ui.DARK)
@@ -163,8 +189,11 @@ class App(ctk.CTk):
             self.bind(f"<F{key}>", lambda _, n=name, p=page_class: self._open(n, p))
             self.buttons[name] = b
 
+        lang_row = ctk.CTkFrame(side, fg_color="transparent")
+        self.lang_button(lang_row, dark=True, side="left")
         ctk.CTkButton(side, text="Sign out", command=self.logout, fg_color=ui.SIDE_2, hover_color=ui.RED, height=40,
                       corner_radius=10, font=(ui.FONT, 14, "bold")).pack(side="bottom", fill="x", padx=14, pady=(6, 20))
+        lang_row.pack(side="bottom", fill="x", padx=14, pady=(6, 0))
         user = ctk.CTkFrame(side, fg_color=ui.SIDE_2, corner_radius=12)
         user.pack(side="bottom", fill="x", padx=14, pady=6)
         ctk.CTkLabel(user, text=self.staff_name, font=(ui.FONT, 15, "bold"), text_color="white").pack(
@@ -192,5 +221,7 @@ class App(ctk.CTk):
 
 def main():
     Database().init_db()
+    i18n.install()
+    ui.use_language(Database().setting("language"))
     backup_db()
     App().mainloop()

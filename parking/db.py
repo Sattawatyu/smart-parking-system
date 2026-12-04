@@ -28,6 +28,10 @@ DEFAULT_SETTINGS = {
     "round_up_minutes": "30",   # leftover minutes above this count as a full hour
     "overstay_hours": "24",     # dashboard warns about cars parked longer than this
     "backup_keep_days": "14",
+    "language": "en",          # en | th  (interface language, switch from the sidebar)
+    "ai_provider": "auto",     # auto | gemini | openai | claude  (keys come from environment variables)
+    "ai_model": "",            # blank = provider default
+    "ai_base_url": "",         # OpenAI-compatible endpoint, e.g. http://localhost:11434/v1 for Ollama
 }
 
 SCHEMA = """
@@ -156,13 +160,14 @@ class Database:
         except (TypeError, ValueError):
             return cast(DEFAULT_SETTINGS[key])
 
-    def save_settings(self, values, staff_id=None):
+    def save_settings(self, values, staff_id=None, log=True):
         conn = self.connect()
         with conn:
             conn.executemany("INSERT INTO settings (key, value) VALUES (?, ?) "
                              "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                              [(k, str(v)) for k, v in values.items()])
-            self.log(conn, staff_id, "settings.update", ", ".join(f"{k}={v}" for k, v in values.items()))
+            if log:
+                self.log(conn, staff_id, "settings.update", ", ".join(f"{k}={v}" for k, v in values.items()))
         conn.close()
 
     # ---------- audit log ----------

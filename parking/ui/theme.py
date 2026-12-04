@@ -6,6 +6,8 @@ from tkinter import messagebox, ttk
 
 import customtkinter as ctk
 
+from ..i18n import set_lang, t
+
 BG = "#F1F5F9"
 CARD = "#FFFFFF"
 LINE = "#E2E8F0"
@@ -21,6 +23,14 @@ RED = "#DC2626"
 ORANGE = "#EA580C"
 SOFT = {BLUE: "#EEF2FF", GREEN: "#DCFCE7", RED: "#FEE2E2", ORANGE: "#FFEDD5", GRAY: "#F1F5F9"}
 FONT = "Segoe UI" if sys.platform == "win32" else "Helvetica"
+FONT_TH = "Leelawadee UI" if sys.platform == "win32" else "Tlwg Typist"
+
+
+def use_language(code):
+    """Switch the interface language and pick a font that has Thai glyphs when needed."""
+    global FONT
+    set_lang(code)
+    FONT = FONT_TH if code == "th" else ("Segoe UI" if sys.platform == "win32" else "Helvetica")
 
 
 def money(value, currency="THB"):
@@ -205,7 +215,7 @@ def table(parent, columns, widths, height=None):
     frame.pack(fill="both", expand=True, padx=16, pady=(6, 16))
     tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse", height=height or 10)
     for col, w in zip(columns, widths, strict=False):
-        tree.heading(col, text=col)
+        tree.heading(col, text=t(col))
         tree.column(col, width=w, minwidth=40, anchor="center")
     bar = ctk.CTkScrollbar(frame, command=tree.yview)
     tree.configure(yscrollcommand=bar.set)
@@ -245,11 +255,11 @@ def set_text(e, value):
 
 
 def confirm(text, title="Please confirm"):
-    return messagebox.askyesno(title, text)
+    return messagebox.askyesno(t(title), t(text))
 
 
 def info(text, title="Done"):
-    messagebox.showinfo(title, text)
+    messagebox.showinfo(t(title), t(text))
 
 
 def nice_sqlite_error(err):
